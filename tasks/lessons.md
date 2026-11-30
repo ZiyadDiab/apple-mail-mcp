@@ -177,3 +177,13 @@ The `(\Sent) "/" "Sent Messages"` line in an IMAP `LIST` response confirms the c
 - **Adding a new account type (Gmail, Exchange, custom IMAP):** follow lesson 8 for credential storage, lesson 10's structure for the config entry. Watch out for lesson 6 — every multi-word mailbox name needs quoting.
 - **Debugging "looks fine on Mac but broken on phone":** lesson 3 is the prompt to check iPhone immediately, and lesson 9 is the prompt to drop to raw MIME.
 - **Writing HTML helpers:** lesson 4 — no inline colors, no font declarations.
+
+---
+
+## 5. Replies of accounts without IMAP access must not fall back to the editor
+
+**Symptom:** Drafts via `compose_email` were clean (relay over IMAP), but every *reply* from projekt@ (no Keychain password) went through Mail's compose editor and came out purple (lesson 1).
+
+**Cause:** `reply_to_email` only had the server path for accounts with IMAP credentials; everything else fell through to the GUI path.
+
+**Fix (30.11.2026):** Draft replies of such accounts read the original via Mail's `source`, build the reply in Python (`save_reply_draft_from_source`: quote, `In-Reply-To`, `References`) and store it over IMAP in the relay's Drafts. `to` replaces recipients but keeps the thread. HTML replies also go server-direct; only the original sits in the blockquote. Only `mode="send"` for accounts without credentials still uses the editor.

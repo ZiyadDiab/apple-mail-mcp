@@ -17,6 +17,7 @@ import email as email_mod
 import imaplib
 import mimetypes
 import re
+from html import escape as html_escape
 import smtplib
 import subprocess
 import time
@@ -571,15 +572,37 @@ def _plain_body(msg) -> str:
 _REPLY_PREFIX_RE = re.compile(r"^\s*(re|aw|wg|fwd?)\s*:", re.IGNORECASE)
 
 
-def _build_reply_parts(orig, my_email: str, reply_body: str, reply_to_all: bool):
-    """Compute (to, cc_list, subject, body, in_reply_to, references) for a reply."""
+def _build_reply_parts(
+    orig,
+    my_email: str,
+    reply_body: str,
+    reply_to_all: bool,
+    to_override: Optional[str] = None,
+    body_html: Optional[str] = None,
+):
+    """Compute (to, cc_list, subject, body, html, in_reply_to, references) for a reply.
+
+    Replying to one's own sent message addresses its recipients, like Mail does.
+    *to_override* replaces the recipients but keeps the thread (headers and quote).
+    *body_html* gets the original quoted below it; only the original sits in the
+    blockquote, never the new text.
+    """
     from_pairs = getaddresses([str(orig["From"] or "")])
     from_name, from_addr = from_pairs[0] if from_pairs else ("", "")
+    mine = my_email.lower()
 
-    to = from_addr or str(orig["From"] or "")
+    if (from_addr or "").lower() == mine:
+        own_to = [a for _n, a in getaddresses([str(orig["To"] or "")]) if a and a.lower() != mine]
+        to = ", ".join(own_to) or from_addr
+    else:
+        to = from_addr or str(orig["From"] or "")
+    if to_override:
+        to = ", ".join(_split_addresses(to_override))
+    to_lower = {a.lower() for a in _split_addresses(to)}
+
     cc_list: List[str] = []
     if reply_to_all:
-        skip = {my_email.lower(), (from_addr or "").lower()}
+        skip = {mine, (from_addr or "").lower()} | to_lower
         for _name, addr in getaddresses([str(orig["To"] or ""), str(orig["Cc"] or "")]):
             al = addr.lower()
             if al and al not in skip and al not in {c.lower() for c in cc_list}:
@@ -594,12 +617,70 @@ def _build_reply_parts(orig, my_email: str, reply_body: str, reply_to_all: bool)
         intro = f"Am {dt.strftime('%d.%m.%Y um %H:%M')} schrieb {from_name or from_addr}:"
     except (TypeError, ValueError):
         intro = f"{from_name or from_addr} schrieb:"
-    quoted = "\n".join("> " + line for line in _plain_body(orig).splitlines())
+    original = _plain_body(orig)
+    quoted = "\n".join("> " + line for line in original.splitlines())
     body = reply_body.rstrip() + "\n\n" + intro + "\n" + quoted
+
+    html = None
+    if body_html:
+        html = (
+            body_html
+            + "<br><br><div>" + html_escape(intro) + "</div>"
+            + '<blockquote type="cite">'
+            + html_escape(original).replace("\n", "<br>")
+            + "</blockquote>"
+        )
 
     msg_id = str(orig["Message-ID"] or "").strip()
     references = (str(orig["References"] or "").strip() + " " + msg_id).strip()
-    return to, cc_list, subject, body, msg_id, references
+    return to, cc_list, subject, body, html, msg_id, references
+
+
+def save_reply_draft_from_source(
+    raw_source,
+    account: str,
+    sender_email: str,
+    reply_body: str,
+    reply_to_all: bool = False,
+    to: Optional[str] = None,
+    cc: Optional[str] = None,
+    bcc: Optional[str] = None,
+    attachments: Optional[List[str]] = None,
+    body_html: Optional[str] = None,
+    store_account: Optional[str] = None,
+    store_email: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """Save a reply to the message in *raw_source* (RFC 822) as an IMAP draft.
+
+    For accounts without IMAP access the original comes from Mail.app's
+    ``source`` and the draft goes to a relay account's Drafts (*store_account*).
+    No compose editor is involved, so nothing renders purple.
+    """
+    if isinstance(raw_source, str):
+        orig = email_mod.message_from_string(raw_source, policy=policy.default)
+    else:
+        orig = email_mod.message_from_bytes(raw_source, policy=policy.default)
+    if not orig["Message-ID"]:
+        return False, "Original message has no Message-ID; cannot thread the reply."
+    to_addr, cc_list, subject, body, html, msg_id, references = _build_reply_parts(
+        orig, sender_email, reply_body, reply_to_all, to_override=to, body_html=body_html
+    )
+    _merge_cc(cc_list, cc, to_addr)
+    return save_draft_via_imap(
+        account, sender_email, to_addr, subject, body,
+        html=html, cc=", ".join(cc_list) or None, bcc=bcc, attachments=attachments,
+        in_reply_to=msg_id, references=references,
+        store_account=store_account, store_email=store_email,
+    )
+
+
+def _merge_cc(cc_list: List[str], extra: Optional[str], to: str) -> None:
+    """Add *extra* CC addresses that are not already in CC or To."""
+    have = {c.lower() for c in cc_list} | {a.lower() for a in _split_addresses(to)}
+    for addr in _split_addresses(extra):
+        if addr.lower() not in have:
+            cc_list.append(addr)
+            have.add(addr.lower())
 
 
 def reply_via_smtp(
@@ -614,6 +695,8 @@ def reply_via_smtp(
     cc: Optional[str] = None,
     bcc: Optional[str] = None,
     attachments: Optional[List[str]] = None,
+    to: Optional[str] = None,
+    body_html: Optional[str] = None,
 ) -> Tuple[bool, str]:
     """Reply to the newest *mailbox* message matching *subject_keyword*, server-direct.
 
@@ -643,22 +726,20 @@ def reply_via_smtp(
     except (imaplib.IMAP4.error, OSError) as e:
         return False, f"IMAP lookup failed: {e}"
 
-    to, cc_list, subject, body, msg_id, references = _build_reply_parts(
-        orig, sender_email, reply_body, reply_to_all
+    to_addr, cc_list, subject, body, html, msg_id, references = _build_reply_parts(
+        orig, sender_email, reply_body, reply_to_all, to_override=to, body_html=body_html
     )
-    for addr in _split_addresses(cc):
-        if addr.lower() not in {c.lower() for c in cc_list}:
-            cc_list.append(addr)
+    _merge_cc(cc_list, cc, to_addr)
     cc_str = ", ".join(cc_list) if cc_list else None
 
     if mode == "send":
         return send_via_smtp(
-            account, sender_email, to, subject, body,
-            html=None, cc=cc_str, bcc=bcc, attachments=attachments,
+            account, sender_email, to_addr, subject, body,
+            html=html, cc=cc_str, bcc=bcc, attachments=attachments,
             in_reply_to=msg_id, references=references,
         )
     return save_draft_via_imap(
-        account, sender_email, to, subject, body,
-        html=None, cc=cc_str, bcc=bcc, attachments=attachments,
+        account, sender_email, to_addr, subject, body,
+        html=html, cc=cc_str, bcc=bcc, attachments=attachments,
         in_reply_to=msg_id, references=references,
     )

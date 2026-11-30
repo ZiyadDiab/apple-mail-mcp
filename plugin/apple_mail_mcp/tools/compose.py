@@ -43,6 +43,7 @@ from apple_mail_mcp.smtp_send import (
     has_smtp_credentials,
     send_via_smtp,
     save_draft_via_imap,
+    save_reply_draft_from_source,
     reply_via_smtp,
 )
 
@@ -195,6 +196,50 @@ def _save_draft_via_relay(account, sender_override, **draft):
         store_account=relay[0],
         store_email=relay[1],
         **draft,
+    )
+    return msg if ok else f"Error: {msg}"
+
+
+def _newest_inbox_source(account, subject_keyword):
+    """RFC 822 source of the newest inbox message whose subject contains the keyword."""
+    script = f'''
+    tell application "Mail"
+        set targetAccount to account "{escape_applescript(account)}"
+        {inbox_mailbox_script("inboxMailbox", "targetAccount")}
+        set matches to (messages of inboxMailbox whose subject contains "{escape_applescript(subject_keyword)}")
+        if (count of matches) is 0 then return "Error: no message found"
+        set best to item 1 of matches
+        repeat with m in matches
+            if (date received of m) > (date received of best) then set best to m
+        end repeat
+        return source of best
+    end tell
+    '''
+    try:
+        return run_applescript(script)
+    except Exception as e:  # noqa: BLE001 - AppleScript errors vary
+        return f"Error: {e}"
+
+
+def _reply_draft_via_relay(account, sender_override, subject_keyword, **reply):
+    """Save a reply for an account without IMAP access in a relay's Drafts.
+
+    The original comes from Mail.app's raw source; the draft is built in Python
+    and stored over IMAP, so Mail's compose editor (purple on iOS) is never used.
+    Returns the tool message, or None when no relay or original is available.
+    """
+    relay = _draft_relay(account)
+    if relay is None:
+        return None
+    sender_email = sender_override or _resolve_sender_address(account)
+    if not sender_email:
+        return None
+    raw = _newest_inbox_source(account, subject_keyword)
+    if not raw or str(raw).startswith("Error:"):
+        return None
+    ok, msg = save_reply_draft_from_source(
+        raw, account, sender_email,
+        store_account=relay[0], store_email=relay[1], **reply,
     )
     return msg if ok else f"Error: {msg}"
 
@@ -777,6 +822,7 @@ def reply_to_email(
     attachments: Optional[str] = None,
     body_html: Optional[str] = None,
     from_address: Optional[str] = None,
+    to: Optional[str] = None,
 ) -> str:
     """
     Reply to an email matching a subject keyword. Defaults to saving as a draft —
@@ -794,6 +840,7 @@ def reply_to_email(
         attachments: Optional file paths to attach, comma-separated for multiple (e.g., "/path/to/file1.png,/path/to/file2.pdf")
         body_html: Optional HTML body for rich formatting (bold, headings, links, colors). When provided, the reply is pasted as HTML. The plain 'reply_body' field is still required as fallback text.
         from_address: Optional sender address to use for this reply. Must be one of the account's configured email addresses. When omitted, Mail uses the account's default "Send new messages from" setting.
+        to: Optional recipients (comma-separated) that replace the reply's To while keeping the thread (quote and threading headers), e.g. to follow up with one person from a long thread.
 
     Returns:
         Confirmation message with details of the reply sent, saved draft, or opened draft
@@ -832,7 +879,7 @@ def reply_to_email(
     # plain-text replies; HTML replies fall through to the GUI path below. Any
     # failure also falls through, so the legacy path stays as a safety net.
     _effective_mode = effective_mode
-    if _effective_mode in ("send", "draft") and not body_html:
+    if _effective_mode in ("send", "draft"):
         _sender_email = (
             (sender_override or _resolve_sender_address(account))
             if account_config(account) is not None
@@ -854,10 +901,36 @@ def reply_to_email(
                 cc=cc,
                 bcc=bcc,
                 attachments=_validated or None,
+                to=to,
+                body_html=body_html,
             )
             if _ok:
                 return _msg
-            # else: fall through to the legacy GUI path below
+            # else: fall through to the relay or legacy GUI path below
+
+    # --- Relay path: account without IMAP access, draft only ---
+    # The draft is built in Python and stored over IMAP in a relay account's
+    # Drafts, keeping this account as From. Never via Mail's compose editor,
+    # whose share wrapper renders the text purple (lessons.md 1).
+    if effective_mode == "draft":
+        _validated = None
+        if attachments:
+            _validated, _err = _validate_attachment_paths(attachments)
+            if _err:
+                return _err
+        relayed = _reply_draft_via_relay(
+            account, sender_override, subject_keyword,
+            reply_body=reply_body, reply_to_all=reply_to_all, to=to,
+            cc=cc, bcc=bcc, attachments=_validated or None, body_html=body_html,
+        )
+        if relayed is not None:
+            return relayed
+
+    if to:
+        return (
+            "Error: 'to' needs the IMAP path (account with IMAP access or a draft "
+            "relay); the Mail editor path cannot replace reply recipients."
+        )
 
     # Escape all user inputs for AppleScript
     safe_account = escape_applescript(account)

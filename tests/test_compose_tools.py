@@ -1631,3 +1631,114 @@ class RelayStorageTests(unittest.TestCase):
         self.assertEqual(args[1], "me@icloud.com")
         self.assertIn("me@work.com", str(args[5]["From"]))
         self.assertIn("Stored in: Drafts of iCloud", msg)
+
+
+ORIGINAL_SOURCE = (
+    "From: Alex Beispiel <alex@kunde.example>\r\n"
+    "To: me@work.com, raphaela@kunde.example\r\n"
+    "Cc: bernhard@it.example\r\n"
+    "Subject: AW: Testung erweitern\r\n"
+    "Date: Tue, 24 Nov 2026 08:13:34 +0100\r\n"
+    "Message-ID: <orig-1@kunde.example>\r\n"
+    "References: <erste@work.com>\r\n"
+    "Content-Type: text/plain; charset=utf-8\r\n"
+    "\r\n"
+    "Hallo zusammen,\r\nErste Zeile.\r\n"
+)
+
+
+class ReplyRelayTests(unittest.TestCase):
+    """Replies of accounts without IMAP access go via IMAP to a relay, never the editor."""
+
+    def setUp(self):
+        compose_tools._draft_relay_cache = None
+
+    def tearDown(self):
+        compose_tools._draft_relay_cache = None
+
+    def _run(self, **kw):
+        from apple_mail_mcp import smtp_send
+        with patch.object(compose_tools, "account_config",
+                          side_effect=lambda a: {"imap_host": "x"} if a == "iCloud" else None), \
+             patch.object(compose_tools, "has_smtp_credentials",
+                          side_effect=lambda a, e: a == "iCloud"), \
+             patch.object(compose_tools, "_resolve_sender_address",
+                          side_effect=lambda a: {"iCloud": "me@icloud.com",
+                                                 "Work": "me@work.com"}.get(a)), \
+             patch.object(compose_tools, "_list_account_names", return_value=["Work", "iCloud"]), \
+             patch.dict("os.environ", {"APPLE_MAIL_DRAFT_RELAY": ""}), \
+             patch.object(compose_tools, "run_applescript", return_value=ORIGINAL_SOURCE) as osa, \
+             patch.object(smtp_send, "save_draft_via_imap", return_value=(True, "SAVED")) as save:
+            result = compose_tools.reply_to_email(
+                account="Work", subject_keyword="Testung", reply_body="Neue Zeile", **kw
+            )
+        return result, save, osa
+
+    def test_reply_draft_goes_to_relay_with_thread_headers(self):
+        result, save, osa = self._run(mode="draft", to="bernhard@it.example",
+                                      cc="raphaela@kunde.example")
+        self.assertEqual(result, "SAVED")
+        self.assertEqual(osa.call_count, 1)
+        self.assertIn("source of best", osa.call_args.args[0])
+        args, kwargs = save.call_args
+        self.assertEqual(args[0], "Work")
+        self.assertEqual(args[1], "me@work.com")
+        self.assertEqual(args[2], "bernhard@it.example")
+        self.assertEqual(args[3], "AW: Testung erweitern")
+        self.assertTrue(args[4].startswith("Neue Zeile\n\nAm 24.11.2026"))
+        self.assertIn("> Erste Zeile.", args[4])
+        self.assertEqual(kwargs["cc"], "raphaela@kunde.example")
+        self.assertEqual(kwargs["in_reply_to"], "<orig-1@kunde.example>")
+        self.assertEqual(kwargs["references"], "<erste@work.com> <orig-1@kunde.example>")
+        self.assertEqual(kwargs["store_account"], "iCloud")
+        self.assertEqual(kwargs["store_email"], "me@icloud.com")
+
+    def test_to_without_any_imap_path_is_an_error_not_the_editor(self):
+        with patch.object(compose_tools, "account_config", return_value=None), \
+             patch.dict("os.environ", {"APPLE_MAIL_DRAFT_RELAY": "off"}), \
+             patch.object(compose_tools, "run_applescript") as osa:
+            result = compose_tools.reply_to_email(
+                account="Work", subject_keyword="Testung", reply_body="x",
+                mode="draft", to="a@b.example",
+            )
+        self.assertTrue(result.startswith("Error: 'to' needs the IMAP path"))
+        osa.assert_not_called()
+
+
+class ReplyPartsTests(unittest.TestCase):
+    def _orig(self, source=ORIGINAL_SOURCE):
+        import email
+        from email import policy
+        return email.message_from_string(source, policy=policy.default)
+
+    def test_reply_all_skips_me_and_sender(self):
+        from apple_mail_mcp.smtp_send import _build_reply_parts
+        to, cc, subject, body, html, mid, refs = _build_reply_parts(
+            self._orig(), "me@work.com", "Hi", True)
+        self.assertEqual(to, "alex@kunde.example")
+        self.assertEqual(cc, ["raphaela@kunde.example", "bernhard@it.example"])
+        self.assertIsNone(html)
+
+    def test_reply_to_own_sent_mail_addresses_its_recipients(self):
+        from apple_mail_mcp.smtp_send import _build_reply_parts
+        own = ORIGINAL_SOURCE.replace("From: Alex Beispiel <alex@kunde.example>",
+                                      "From: Me <me@work.com>")
+        to, cc, *_ = _build_reply_parts(self._orig(own), "me@work.com", "Hi", True)
+        self.assertEqual(to, "raphaela@kunde.example")
+        self.assertEqual(cc, ["bernhard@it.example"])
+
+    def test_html_reply_quotes_only_the_original(self):
+        from apple_mail_mcp.smtp_send import _build_reply_parts
+        *_, html, _mid, _refs = _build_reply_parts(
+            self._orig(), "me@work.com", "Hi", False, body_html="<p>Neu</p>")
+        neu, zitat = html.split('<blockquote type="cite">')
+        self.assertIn("<p>Neu</p>", neu)
+        self.assertNotIn("Neu", zitat)
+        self.assertIn("Erste Zeile.", zitat)
+
+    def test_to_override_removes_address_from_cc(self):
+        from apple_mail_mcp.smtp_send import _build_reply_parts
+        to, cc, *_ = _build_reply_parts(self._orig(), "me@work.com", "Hi", True,
+                                        to_override="bernhard@it.example")
+        self.assertEqual(to, "bernhard@it.example")
+        self.assertEqual(cc, ["raphaela@kunde.example"])

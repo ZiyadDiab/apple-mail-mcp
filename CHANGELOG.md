@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - `reply_to_email` drafts of accounts without IMAP access (e.g. Exchange) no longer go through Mail's compose editor, which rendered the text purple on iOS: the reply is built in Python from the original's raw source and stored over IMAP in the draft relay's Drafts, with quote and threading headers. HTML replies also take the server path.
+- Long Message-IDs in `In-Reply-To` and `References` are no longer turned into RFC 2047 encoded words (headers fold only past 998 characters), which broke threading in Outlook and Gmail.
 
 ### Added
 - `reply_to_email(to=...)` replaces the reply's recipients while keeping the thread. Replying to one's own sent message now addresses its recipients.

@@ -231,6 +231,11 @@ def _build_message(
             filename=path.name,
         )
 
+    # Fold headers only past RFC 5322's 998 characters. The default (78) turns a
+    # long Message-ID in In-Reply-To or References into RFC 2047 encoded words
+    # (=?utf-8?q?...), which breaks threading in Outlook and Gmail. The body is
+    # already encoded above, so this changes header folding only.
+    msg.policy = policy.default.clone(max_line_length=998)
     return msg
 
 

@@ -1742,3 +1742,16 @@ class ReplyPartsTests(unittest.TestCase):
                                         to_override="bernhard@it.example")
         self.assertEqual(to, "bernhard@it.example")
         self.assertEqual(cc, ["raphaela@kunde.example"])
+
+
+class ThreadingHeaderTests(unittest.TestCase):
+    def test_long_message_ids_stay_plain_in_threading_headers(self):
+        from apple_mail_mcp.smtp_send import _build_message
+        irt = "<AM7PR02MB57662DEDF41102A2426DB7228D442@AM7PR02MB5766.eurprd02.prod.outlook.com>"
+        refs = "<erste@alpine-valley.example> " + irt
+        raw = _build_message("me@work.com", "a@b.example", "Betreff", "Grüße", None,
+                             None, None, None, in_reply_to=irt, references=refs).as_bytes()
+        kopf = raw.split(b"\n\n", 1)[0].decode()
+        self.assertIn("In-Reply-To: " + irt, kopf)
+        self.assertIn("References: " + refs, kopf)
+        self.assertNotIn("=?utf-8?q?", kopf)
